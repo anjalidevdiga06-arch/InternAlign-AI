@@ -12,10 +12,14 @@ import plotly.express as px
 import fitz
 import re
 import io
-
+import random
+import json
+import ollama
+import requests
+from supabase import create_client
 from datetime import datetime
 from xml.sax.saxutils import escape
-
+from modules.career_digital_twin import build_career_twin
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
@@ -33,8 +37,14 @@ from modules.recommendation_engine import (
 )
 
 from modules.ml_model import predict_suitability
-
-
+from modules.gmail_tracker import detect_applications_for_user
+from modules.gmail_oauth import (
+    get_google_authorization_url,
+    exchange_authorization_code,
+    encrypt_token,
+    get_user_credentials,
+)
+from urllib.parse import urlparse
 # =========================================================
 # PAGE CONFIGURATION
 # =========================================================
@@ -45,7 +55,399 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+# =========================================================
+# SUPABASE CONNECTION
+# =========================================================
 
+if "supabase_client" not in st.session_state:
+
+    st.session_state.supabase_client = create_client(
+        st.secrets["SUPABASE_URL"],
+        st.secrets["SUPABASE_KEY"]
+    )
+
+
+# =========================================================
+# PASSWORD RECOVERY HANDLER
+# =========================================================
+
+if "password_recovery_active" not in st.session_state:
+    st.session_state.password_recovery_active = False
+
+if "password_recovery_error" not in st.session_state:
+    st.session_state.password_recovery_error = None
+
+
+# Read recovery details from the URL
+
+recovery_token_hash = st.query_params.get("token_hash")
+recovery_type = st.query_params.get("type")
+
+
+# Verify the recovery link
+
+if recovery_token_hash and recovery_type == "recovery":
+
+    try:
+
+        st.session_state.supabase_client.auth.verify_otp(
+            {
+                "token_hash": recovery_token_hash,
+                "type": "recovery"
+            }
+        )
+
+        st.session_state.password_recovery_active = True
+        st.session_state.password_recovery_error = None
+
+        # Remove the recovery token from the browser URL
+        st.query_params.clear()
+
+    except Exception as e:
+
+        st.session_state.password_recovery_active = False
+        st.session_state.password_recovery_error = str(e)
+
+        st.query_params.clear()
+
+
+# =========================================================
+# SET NEW PASSWORD PAGE
+# =========================================================
+
+if st.session_state.password_recovery_active:
+
+    st.title("🔐 InternAlign AI")
+    st.subheader("Set Your New Password")
+
+    st.write(
+        "Your recovery link has been verified. "
+        "Please choose a new password."
+    )
+
+    with st.form("new_password_form"):
+
+        new_password = st.text_input(
+            "New Password",
+            type="password"
+        )
+
+        confirm_new_password = st.text_input(
+            "Confirm New Password",
+            type="password"
+        )
+
+        update_password_button = st.form_submit_button(
+            "Update Password",
+            use_container_width=True
+        )
+
+    if update_password_button:
+
+        if not new_password or not confirm_new_password:
+
+            st.warning("Please fill in both password fields.")
+
+        elif new_password != confirm_new_password:
+
+            st.error("Passwords do not match.")
+
+        elif len(new_password) < 6:
+
+            st.error("Password must contain at least 6 characters.")
+
+        else:
+
+            try:
+
+                st.session_state.supabase_client.auth.update_user(
+                    {
+                        "password": new_password
+                    }
+                )
+
+                # End the recovery session
+                try:
+                    st.session_state.supabase_client.auth.sign_out()
+                except Exception:
+                    pass
+
+                st.session_state.password_recovery_active = False
+                st.session_state.authenticated = False
+                st.session_state.profile_loaded = False
+                st.session_state.user_id = None
+                st.session_state.user_email = None
+
+                st.success(
+                    "Password updated successfully! "
+                    "Please log in using your new password."
+                )
+
+                st.rerun()
+
+            except Exception as e:
+
+                st.error(f"Unable to update password: {e}")
+
+    st.stop()
+
+
+# Display recovery errors
+
+if st.session_state.password_recovery_error:
+
+    st.error(
+        "Password recovery failed. "
+        "The link may have expired or already been used. "
+        "Please request a new reset link."
+    )
+
+    st.session_state.password_recovery_error = None
+
+
+# =========================================================
+# USER LOGIN AND REGISTRATION
+# =========================================================
+
+if "authenticated" not in st.session_state:
+    st.session_state.authenticated = False
+
+
+if not st.session_state.authenticated:
+
+    st.title("🎯 InternAlign AI")
+    st.subheader("Welcome! Please Login or Register")
+
+    login_tab, register_tab = st.tabs(
+        ["Login", "Register"]
+    )
+
+
+    # =====================================================
+    # LOGIN
+    # =====================================================
+
+    with login_tab:
+
+        with st.form("login_form"):
+
+            login_email = st.text_input("Email")
+
+            login_password = st.text_input(
+                "Password",
+                type="password"
+            )
+
+            login_button = st.form_submit_button(
+                "Login",
+                use_container_width=True
+            )
+
+        if login_button:
+
+            try:
+
+                if not login_email or not login_password:
+
+                    st.warning("Please enter email and password.")
+
+                else:
+
+                    response = (
+                        st.session_state.supabase_client
+                        .auth.sign_in_with_password(
+                            {
+                                "email": login_email.strip(),
+                                "password": login_password
+                            }
+                        )
+                    )
+
+                    st.session_state.authenticated = True
+                    st.session_state.user_id = response.user.id
+                    st.session_state.user_email = response.user.email
+
+                    st.success("Login successful!")
+
+                    st.rerun()
+
+            except Exception as e:
+
+                st.error(f"Login failed: {e}")
+
+
+        # =================================================
+        # FORGOT PASSWORD
+        # =================================================
+
+        st.divider()
+
+        st.subheader("Forgot Password?")
+
+        with st.form("forgot_password_form"):
+
+            recovery_email = st.text_input(
+                "Enter your registered email",
+                key="recovery_email"
+            )
+
+            reset_button = st.form_submit_button(
+                "Send Password Reset Link",
+                use_container_width=True
+            )
+
+        if reset_button:
+
+            if not recovery_email:
+
+                st.warning("Please enter your registered email.")
+
+            else:
+
+                try:
+
+                    st.session_state.supabase_client.auth.reset_password_for_email(
+                        recovery_email.strip()
+                    )
+
+                    st.success(
+                        "Password reset email requested. "
+                        "Please check your inbox."
+                    )
+
+                except Exception as e:
+
+                    st.error(
+                        f"Password reset failed: {e}"
+                    )
+
+
+        # =================================================
+        # RESEND CONFIRMATION EMAIL
+        # =================================================
+
+        st.divider()
+
+        st.write("Didn't receive the confirmation email?")
+
+        if st.button("Resend Confirmation Email"):
+
+            if not login_email:
+
+                st.warning("Please enter your email address first.")
+
+            else:
+
+                try:
+
+                    st.session_state.supabase_client.auth.resend(
+                        {
+                            "type": "signup",
+                            "email": login_email.strip(),
+                            "options": {
+                                "email_redirect_to": "http://localhost:8501"
+                            }
+                        }
+                    )
+
+                    st.success(
+                        "Confirmation email sent! Check your inbox."
+                    )
+
+                except Exception as e:
+
+                    st.error(
+                        f"Unable to resend email: {e}"
+                    )
+
+
+    # =====================================================
+    # REGISTRATION
+    # =====================================================
+
+    with register_tab:
+
+        with st.form("register_form"):
+
+            register_email = st.text_input(
+                "Email Address"
+            )
+
+            register_password = st.text_input(
+                "Create Password",
+                type="password"
+            )
+
+            confirm_password = st.text_input(
+                "Confirm Password",
+                type="password"
+            )
+
+            register_button = st.form_submit_button(
+                "Create Account",
+                use_container_width=True
+            )
+
+        if register_button:
+
+            if not register_email or not register_password:
+
+                st.warning("Please fill in all required fields.")
+
+            elif register_password != confirm_password:
+
+                st.error("Passwords do not match.")
+
+            elif len(register_password) < 6:
+
+                st.error(
+                    "Password must contain at least 6 characters."
+                )
+
+            else:
+
+                try:
+
+                    response = (
+                        st.session_state.supabase_client
+                        .auth.sign_up(
+                            {
+                                "email": register_email.strip(),
+                                "password": register_password
+                            }
+                        )
+                    )
+
+                    if response.user is not None:
+
+                        if response.session is not None:
+
+                            st.session_state.authenticated = True
+                            st.session_state.user_id = response.user.id
+                            st.session_state.user_email = response.user.email
+
+                            st.success("Account created successfully!")
+
+                            st.rerun()
+
+                        else:
+
+                            st.warning(
+                                "Account created, but no login session "
+                                "was returned. Please try logging in."
+                            )
+
+                    else:
+
+                        st.error(
+                            "Account creation failed. Please try again."
+                        )
+
+                except Exception as e:
+
+                    st.error(f"Registration failed: {e}")
+
+    st.stop()
 
 # =========================================================
 # 2. PREMIUM DARK PURPLE THEME
@@ -617,34 +1019,204 @@ if "resume_skills" not in st.session_state:
     st.session_state.resume_skills = []
 
 
+
+
 # =========================================================
-# 4. INTERNSHIP DATABASE
+# 4. DYNAMIC INTERNSHIP DATABASE
 # =========================================================
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def load_internships():
-    return pd.read_csv("data/internships.csv")
+
+    # Existing CSV is our backup
+    fallback_data = pd.read_csv("data/internships.csv")
+
+    try:
+
+        app_id = st.secrets["ADZUNA_APP_ID"]
+        app_key = st.secrets["ADZUNA_APP_KEY"]
+
+        url = (
+            "https://api.adzuna.com/v1/api/jobs/"
+            "in/search/1"
+        )
+
+        params = {
+            "app_id": app_id,
+            "app_key": app_key,
+            "results_per_page": 50,
+            "what": "internship",
+            "where": "India",
+            "content-type": "application/json"
+        }
+
+        response = requests.get(
+            url,
+            params=params,
+            timeout=20
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        jobs = data.get("results", [])
+
+        dynamic_records = []
+
+        skill_keywords = [
+            "Python", "Java", "C", "C++", "SQL",
+            "HTML", "CSS", "JavaScript", "React",
+            "Machine Learning", "Deep Learning",
+            "TensorFlow", "PyTorch", "Pandas",
+            "NumPy", "Excel", "Power BI", "AWS",
+            "Cloud", "Data Analysis", "NLP"
+        ]
+
+        for job in jobs:
+
+            title = job.get("title", "")
+            description = job.get("description", "")
+
+            combined_text = (
+                title + " " + description
+            ).lower()
+
+            # Keep internship-related listings only
+            if not any(word in combined_text for word in [
+                "intern", "internship", "trainee"
+            ]):
+                continue
+
+            company_data = job.get("company", {})
+
+            company = company_data.get(
+                "display_name", "Not specified"
+            )
+
+            location_data = job.get("location", {})
+
+            location = location_data.get(
+                "display_name", "India"
+            )
+
+            matched_skills = [
+                skill for skill in skill_keywords
+                if skill.lower() in combined_text
+            ]
+
+            if any(word in combined_text for word in [
+                "machine learning", "deep learning",
+                "artificial intelligence", " ai "
+            ]):
+                domain = "AI/ML"
+
+            elif any(word in combined_text for word in [
+                "data science", "data analyst",
+                "data analytics"
+            ]):
+                domain = "Data Science"
+
+            elif any(word in combined_text for word in [
+                "web developer", "frontend",
+                "backend", "react"
+            ]):
+                domain = "Web Development"
+
+            elif any(word in combined_text for word in [
+                "cloud", "aws", "azure"
+            ]):
+                domain = "Cloud"
+
+            else:
+                domain = "Software Development"
+
+            if "remote" in combined_text:
+                work_mode = "Remote"
+
+            elif "hybrid" in combined_text:
+                work_mode = "Hybrid"
+
+            else:
+                work_mode = "On-site"
+
+            dynamic_records.append({
+
+                "Company": company,
+                "Role": title,
+                "Skills": ", ".join(matched_skills),
+                "Domain": domain,
+                "Work Mode": work_mode,
+
+                # Adzuna salary is not assumed to be
+                # a monthly internship stipend.
+                "Stipend": 0,
+
+                "Experience Level": "Beginner",
+                "Eligible Degree": "Any",
+                "Eligible Year": "Any",
+
+                "Location": location,
+                "Apply URL": job.get("redirect_url", ""),
+                "Posted Date": job.get("created", ""),
+                "Source": "Adzuna"
+
+            })
+
+        if dynamic_records:
+
+            return pd.DataFrame(dynamic_records)
+
+        return fallback_data
+
+    except Exception as error:
+
+        st.warning(
+            "Live internship data is currently unavailable. "
+            "Showing the saved sample dataset instead."
+        )
+
+        return fallback_data
+
+
 
 
 internships = load_internships()
+
+st.write("Internship source:", internships["Source"].iloc[0] if "Source" in internships.columns else "Sample CSV")
+
+
+# Convert DataFrame rows into the format
+# expected by the recommendation engine
 
 internship_records = []
 
 for _, row in internships.iterrows():
 
     internship_records.append({
+
         "title": row["Role"],
         "company": row["Company"],
+
         "skills": [
             skill.strip()
             for skill in str(row["Skills"]).split(",")
+            if skill.strip()
         ],
+
         "domain": row["Domain"],
         "work_mode": row["Work Mode"],
         "experience_level": row["Experience Level"],
         "eligible_degree": row["Eligible Degree"],
-        "eligible_year": row["Eligible Year"]
+        "eligible_year": row["Eligible Year"],
+
+        "location": row.get("Location", ""),
+        "apply_url": row.get("Apply URL", ""),
+        "posted_date": row.get("Posted Date", ""),
+        "source": row.get("Source", "Sample CSV")
+
     })
+
 
 
 # =========================================================
@@ -662,6 +1234,7 @@ skill_list = [
 ]
 
 
+
 # =========================================================
 # 6. RESUME FUNCTIONS
 # =========================================================
@@ -671,7 +1244,7 @@ def extract_resume_text(uploaded_file):
     text = ""
 
     pdf = fitz.open(
-        stream=uploaded_file.read(),
+        stream=uploaded_file.getvalue(),
         filetype="pdf"
     )
 
@@ -695,6 +1268,142 @@ def extract_skills(text):
             found_skills.append(skill)
 
     return found_skills
+
+
+def extract_resume_profile(text):
+
+    extracted = {}
+
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip()
+    ]
+
+    # EMAIL
+    email = re.search(
+        r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b',
+        text
+    )
+
+    if email:
+        extracted["email"] = email.group(0)
+
+    # PHONE NUMBER
+    phone = re.search(
+        r'(?<!\d)(?:\+91[-\s]?)?[6-9]\d{9}(?!\d)',
+        text
+    )
+
+    if phone:
+        extracted["phone"] = phone.group(0)
+
+    # NAME - first suitable heading line
+    for line in lines[:8]:
+
+        if (
+            len(line.split()) >= 2
+            and len(line) <= 50
+            and not re.search(
+                r'resume|curriculum vitae|email|phone|mobile|contact',
+                line,
+                re.IGNORECASE
+            )
+            and not re.search(r'[@\d]', line)
+        ):
+            extracted["name"] = line
+            break
+
+    # COLLEGE
+    for line in lines:
+
+        if re.search(
+            r'college|university|institute|engineering college',
+            line,
+            re.IGNORECASE
+        ):
+            extracted["college"] = line
+            break
+
+    # DEGREE
+    degree_patterns = {
+        "B.E": r'\bB\.?\s*E\.?\b',
+        "B.Tech": r'\bB\.?\s*Tech\b',
+        "B.Sc": r'\bB\.?\s*Sc\b',
+        "BCA": r'\bBCA\b',
+        "MCA": r'\bMCA\b'
+    }
+
+    for degree, pattern in degree_patterns.items():
+
+        if re.search(pattern, text, re.IGNORECASE):
+            extracted["degree"] = degree
+            break
+
+    # BRANCH
+    branch_patterns = [
+        "Artificial Intelligence and Machine Learning",
+        "Computer Science and Engineering",
+        "Information Science and Engineering",
+        "Electronics and Communication Engineering",
+        "Electrical and Electronics Engineering",
+        "Mechanical Engineering",
+        "Civil Engineering",
+        "Data Science"
+    ]
+
+    for branch in branch_patterns:
+
+        if re.search(
+            re.escape(branch),
+            text,
+            re.IGNORECASE
+        ):
+            extracted["branch"] = branch
+            break
+
+    # CURRENT YEAR
+    year_patterns = {
+        "1st Year": r'\b(?:1st|first)\s+year\b',
+        "2nd Year": r'\b(?:2nd|second)\s+year\b',
+        "3rd Year": r'\b(?:3rd|third)\s+year\b',
+        "4th Year": r'\b(?:4th|fourth|final)\s+year\b'
+    }
+
+    for year, pattern in year_patterns.items():
+
+        if re.search(pattern, text, re.IGNORECASE):
+            extracted["year"] = year
+            break
+
+    # CGPA
+    cgpa = re.search(
+        r'\b(?:CGPA|C\.G\.P\.A)\s*[:=-]?\s*(10(?:\.0+)?|[0-9](?:\.\d{1,2})?)',
+        text,
+        re.IGNORECASE
+    )
+
+    if cgpa:
+        value = float(cgpa.group(1))
+
+        if 0 <= value <= 10:
+            extracted["cgpa"] = value
+
+    # LOCATION
+    location = re.search(
+        r'(?:Location|Address|City)\s*[:=-]\s*([^\n]+)',
+        text,
+        re.IGNORECASE
+    )
+
+    if location:
+        extracted["location"] = location.group(1).strip()
+
+    # TECHNICAL SKILLS
+    extracted["skills"] = extract_skills(text)
+
+    return extracted
+
 
 
 # =========================================================
@@ -952,6 +1661,7 @@ if st.session_state.show_welcome:
             st.rerun()
 
     st.stop()
+
 # =========================================================
 # 9. SIDEBAR NAVIGATION
 # =========================================================
@@ -972,6 +1682,7 @@ pages = [
     "AI Recommendations",
     "Skill Gap Analysis",
     "What-if Simulator",
+    "AI Career Digital Twin",
     "Project Matching",
     "Learning Roadmap",
     "Interview Preparation",
@@ -986,11 +1697,84 @@ page = st.sidebar.radio(
 
 st.sidebar.markdown("---")
 
+# LOGGED-IN USER
+st.sidebar.write(
+    f"👤 {st.session_state.user_email}"
+)
+
+# LOGOUT BUTTON
+if st.sidebar.button(
+    "🚪 Logout",
+    use_container_width=True
+):
+
+    st.session_state.supabase_client.auth.sign_out()
+
+    st.session_state.authenticated = False
+    st.session_state.profile_loaded = False
+    st.session_state.user_id = None
+    st.session_state.user_email = None
+
+    st.session_state.student_profile = {}
+    st.session_state.applications = []
+    st.session_state.resume_text = ""
+    st.session_state.resume_skills = []
+
+    st.rerun()
+
+st.sidebar.markdown("---")
+
 st.sidebar.caption(
     "InternAlign AI | Student Project"
 )
 
+
+
+# =========================================================
+# LOAD LOGGED-IN USER PROFILE
+# =========================================================
+
+if "profile_loaded" not in st.session_state:
+
+    st.session_state.profile_loaded = False
+
+
+if not st.session_state.profile_loaded:
+
+    try:
+
+        response = (
+            st.session_state.supabase_client
+            .table("profiles")
+            .select("*")
+            .eq("user_id", st.session_state.user_id)
+            .execute()
+        )
+
+        if response.data:
+
+            st.session_state.student_profile = response.data[0]
+
+        else:
+
+            st.session_state.student_profile = {}
+
+        st.session_state.profile_loaded = True
+
+    except Exception as e:
+
+        st.error(f"Unable to load profile: {e}")
+        st.stop()
+
+
+# Load the profile after fetching it from Supabase
+
 profile = st.session_state.student_profile
+
+
+# =========================================================
+# 10. DASHBOARD
+# =========================================================
 
 
 # =========================================================
@@ -1112,6 +1896,10 @@ elif page == "My Profile":
             "Email",
             value=profile.get("email", "")
         )
+        phone = st.text_input(
+            "Phone Number",
+             value=profile.get("phone", "")
+)
 
         college = st.text_input(
             "College",
@@ -1212,24 +2000,57 @@ elif page == "My Profile":
 
         submitted = st.form_submit_button("Save Profile")
 
+        
         if submitted:
 
-            st.session_state.student_profile = {
-                "name": name,
-                "email": email,
-                "college": college,
-                "degree": degree,
-                "branch": branch,
-                "year": year,
-                "experience_level": experience_level,
-                "cgpa": cgpa,
-                "location": location,
-                "work_mode": work_mode,
-                "skills": skills,
-                "interests": interests
-            }
+            try:
 
-            st.success("Profile saved successfully!")
+                profile_data = {
+                    "user_id": st.session_state.user_id,
+                    "name": name,
+                    "email": email,
+                    "phone": phone,
+                    "college": college,
+                    "degree": degree,
+                    "branch": branch,
+                    "year": year,
+                    "experience_level": experience_level,
+                    "cgpa": cgpa,
+                    "location": location,
+                    "work_mode": work_mode,
+                    "skills": skills,
+                    "interests": interests
+                }
+
+                st.session_state.supabase_client.table(
+                    "profiles"
+                ).upsert(
+                    profile_data,
+                    on_conflict="user_id"
+                ).execute()
+
+                st.session_state.student_profile = {
+                    "name": name,
+                    "email": email,
+                    "phone": phone,
+                    "college": college,
+                    "degree": degree,
+                    "branch": branch,
+                    "year": year,
+                    "experience_level": experience_level,
+                    "cgpa": cgpa,
+                    "location": location,
+                    "work_mode": work_mode,
+                    "skills": skills,
+                    "interests": interests
+                }
+
+                st.success("Profile saved successfully!")
+
+            except Exception as e:
+
+                st.error(f"Unable to save profile: {e}")
+
 
 
 # =========================================================
@@ -1899,6 +2720,91 @@ elif page == "What-if Simulator":
         st.write("New skills added:", additional_skills)
 
 
+
+
+# =========================================================
+# AI CAREER DIGITAL TWIN
+# =========================================================
+
+elif page == "AI Career Digital Twin":
+
+    st.title("🧬 AI Career Digital Twin")
+
+    st.write(
+        "Your personal career snapshot based on your "
+        "skills and available internship opportunities."
+    )
+
+    student_skills = profile.get("skills", [])
+
+    if not student_skills:
+
+        st.warning(
+            "Please add your skills in My Profile first."
+        )
+
+    else:
+
+        career_twin = build_career_twin(
+            student_skills,
+            internship_records
+        )
+
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+            st.metric(
+                "Current Skills",
+                career_twin["total_skills"]
+            )
+
+        with col2:
+            st.metric(
+                "Career Readiness",
+                f'{career_twin["readiness_score"]}%'
+            )
+
+        with col3:
+            st.metric(
+                "Internships Analyzed",
+                career_twin["internships_analyzed"]
+            )
+
+        st.divider()
+
+        st.subheader("🌟 Your Current Skills")
+
+        st.write(
+            career_twin["current_skills"]
+        )
+
+        st.subheader("✅ Your Strong Skills")
+
+        if career_twin["top_matched_skills"]:
+            st.write(
+                career_twin["top_matched_skills"]
+            )
+        else:
+            st.info("No matching skills found yet.")
+
+        st.subheader("📚 Skills to Develop")
+
+        if career_twin["top_missing_skills"]:
+            st.write(
+                career_twin["top_missing_skills"]
+            )
+        else:
+            st.success(
+                "Your skills match all analyzed internship requirements!"
+            )
+
+        st.caption(
+            "Readiness is an average skill-match indicator, "
+            "not a prediction of hiring success."
+        )
+
+
+
 # =========================================================
 # 17. PROJECT MATCHING
 # =========================================================
@@ -1998,179 +2904,460 @@ elif page == "Learning Roadmap":
         st.write(f"{index + 1}. {topic}")
 
 
+
+
 # =========================================================
-# 19. INTERVIEW PREPARATION
+# 19. INTERVIEW PREPARATION - AI POWERED MCQ
 # =========================================================
 
 elif page == "Interview Preparation":
 
-    st.title("🎤 Interview Preparation")
+    st.title("🎤 AI Interview Preparation")
 
-    interview_questions = {
-        "Python": [
-            "What is Python?",
-            "What are lists and tuples?",
-            "What is a function?",
-            "What is OOP?"
-        ],
-        "Machine Learning": [
-            "What is Machine Learning?",
-            "What is supervised learning?",
-            "What is overfitting?",
-            "What is model training?"
-        ],
-        "SQL": [
-            "What is SQL?",
-            "What is a primary key?",
-            "What is a foreign key?",
-            "Explain joins."
-        ],
-        "Web Development": [
-            "What is HTML?",
-            "What is CSS?",
-            "What is JavaScript?",
-            "What is responsive design?"
-        ]
-    }
-
-    selected_topic = st.selectbox(
-        "Select Interview Topic",
-        list(interview_questions.keys())
+    st.write(
+        "Generate fresh MCQ questions on any technical topic using AI."
     )
 
-    st.subheader("Practice Questions")
+    st.divider()
 
-    for index, question in enumerate(
-        interview_questions[selected_topic]
+    # =====================================================
+    # 1. TOPIC AND DIFFICULTY
+    # =====================================================
+
+    topic = st.text_input(
+        "Enter Your Topic",
+        value="Python",
+        placeholder="Example: Python, Java, SQL, DBMS, Deep Learning..."
+    )
+
+    difficulty = st.selectbox(
+        "Select Difficulty",
+        ["Easy", "Medium", "Hard"]
+    )
+
+    number_of_questions = st.selectbox(
+        "Number of Questions",
+        [5, 10]
+    )
+
+    # =====================================================
+    # 2. INITIALIZE SESSION STATE
+    # =====================================================
+
+    if "ai_quiz_questions" not in st.session_state:
+        st.session_state.ai_quiz_questions = []
+
+    if "ai_question_index" not in st.session_state:
+        st.session_state.ai_question_index = 0
+
+    if "ai_quiz_score" not in st.session_state:
+        st.session_state.ai_quiz_score = 0
+
+    if "ai_answer_checked" not in st.session_state:
+        st.session_state.ai_answer_checked = False
+
+    if "ai_quiz_id" not in st.session_state:
+        st.session_state.ai_quiz_id = 0
+
+    if "used_ai_questions" not in st.session_state:
+        st.session_state.used_ai_questions = []
+
+    # =====================================================
+    # 3. GENERATE AI QUIZ
+    # =====================================================
+
+    if st.button(
+        "✨ Generate AI Quiz",
+        use_container_width=True
     ):
-        st.write(f"{index + 1}. {question}")
 
-    answer = st.text_area("Write your practice answer")
+        if not topic.strip():
 
-    if st.button("Submit Practice Answer"):
-
-        if answer.strip():
-            st.success(
-                "Your practice answer has been recorded on this page."
-            )
+            st.warning("Please enter a topic.")
 
         else:
-            st.warning("Please enter an answer first.")
 
+            with st.spinner(
+                "AI is generating fresh questions. Please wait..."
+            ):
 
-# =========================================================
-# 20. APPLICATION TRACKER
-# =========================================================
+                try:
 
-elif page == "Application Tracker":
+                    # Get previously asked questions
+                    previous_questions = (
+                        st.session_state.used_ai_questions[-50:]
+                    )
 
-    st.title("📌 Application Tracker")
+                    # AI PROMPT
+                    prompt = f"""
+Generate exactly {number_of_questions} multiple-choice
+questions about the topic: {topic}.
 
-    status_options = [
-        "Applied",
-        "Under Review",
-        "Shortlisted",
-        "Interview",
-        "Selected",
-        "Rejected"
+Difficulty: {difficulty}
+
+IMPORTANT:
+Do not repeat or rephrase any of these previous questions:
+
+{json.dumps(previous_questions)}
+
+Return ONLY valid JSON in this format:
+
+{{
+    "questions": [
+        {{
+            "question": "Question text",
+            "options": [
+                "Option A",
+                "Option B",
+                "Option C",
+                "Option D"
+            ],
+            "correct_answer": "Exact correct option",
+            "explanation": "Clear explanation"
+        }}
     ]
+}}
 
-    st.subheader("➕ Add New Application")
+RULES:
 
-    with st.form("application_form"):
+1. Generate exactly {number_of_questions} questions.
+2. Generate completely new questions.
+3. Do not repeat previous questions.
+4. Every question must have exactly four options.
+5. Only one option must be correct.
+6. correct_answer must exactly match one option.
+7. Give a clear explanation for every question.
+8. Questions must be relevant to {topic}.
+9. Follow the selected difficulty level.
+10. Return JSON only.
+11. Do not return Python code or Markdown.
+"""
 
-        company = st.text_input("Company Name")
-        role = st.text_input("Internship Role")
+                    # CALL OLLAMA AI MODEL
+                    response = ollama.chat(
+                        model="llama3.2:3b",
 
-        status = st.selectbox(
-            "Application Status",
-            status_options
-        )
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You are an expert technical "
+                                    "interview question generator. "
+                                    "Generate fresh questions and "
+                                    "always return valid JSON."
+                                )
+                            },
+                            {
+                                "role": "user",
+                                "content": prompt
+                            }
+                        ],
 
-        submitted = st.form_submit_button("Add Application")
+                        format="json",
 
-        if submitted:
-
-            if company.strip() and role.strip():
-
-                st.session_state.applications.append({
-                    "Company": company.strip(),
-                    "Role": role.strip(),
-                    "Status": status
-                })
-
-                st.success("Application added successfully!")
-
-            else:
-
-                st.warning("Enter company name and role.")
-
-    st.markdown("---")
-    st.subheader("📋 My Applications")
-
-    if st.session_state.applications:
-
-        for index, application in enumerate(
-            st.session_state.applications
-        ):
-
-            with st.container(border=True):
-
-                st.markdown(
-                    f"### 🏢 {application['Company']}"
-                )
-
-                st.write(
-                    f"**Internship Role:** {application['Role']}"
-                )
-
-                current_status = application.get(
-                    "Status", "Applied"
-                )
-
-                if current_status not in status_options:
-                    current_status = "Applied"
-
-                st.write(f"**Current Status:** {current_status}")
-
-                selected_status = st.selectbox(
-                    "Update Application Status",
-                    status_options,
-                    index=status_options.index(current_status),
-                    key=f"application_status_{index}"
-                )
-
-                if st.button(
-                    "Update Status",
-                    key=f"update_application_{index}"
-                ):
-
-                    st.session_state.applications[index]["Status"] = (
-                        selected_status
+                        options={
+                            "temperature": 0.9
+                        }
                     )
 
-                    st.success(
-                        f"Status updated to {selected_status}!"
+                    # CONVERT RESPONSE TO JSON
+                    result = json.loads(
+                        response["message"]["content"]
                     )
+
+                    questions = result["questions"]
+
+                    # =================================================
+                    # 4. VALIDATE GENERATED QUESTIONS
+                    # =================================================
+
+                    if len(questions) != number_of_questions:
+
+                        raise ValueError(
+                            "AI generated an incorrect number of questions. "
+                            "Please try again."
+                        )
+
+                    # Normalize previous questions for comparison
+                    used_question_set = {
+                        " ".join(q.lower().split())
+                        for q in previous_questions
+                    }
+
+                    new_question_set = set()
+
+                    for q in questions:
+
+                        # Check required fields
+                        if not all(
+                            key in q
+                            for key in [
+                                "question",
+                                "options",
+                                "correct_answer",
+                                "explanation"
+                            ]
+                        ):
+
+                            raise ValueError(
+                                "AI generated an incomplete question."
+                            )
+
+                        # Check four options
+                        if len(q["options"]) != 4:
+
+                            raise ValueError(
+                                "A question does not have four options."
+                            )
+
+                        # Check correct answer
+                        if q["correct_answer"] not in q["options"]:
+
+                            raise ValueError(
+                                "Correct answer does not match an option."
+                            )
+
+                        # Check duplicate questions
+                        normalized_question = " ".join(
+                            q["question"].lower().split()
+                        )
+
+                        if normalized_question in used_question_set:
+
+                            raise ValueError(
+                                "AI repeated an earlier question. "
+                                "Click Generate AI Quiz to try again."
+                            )
+
+                        if normalized_question in new_question_set:
+
+                            raise ValueError(
+                                "AI generated duplicate questions "
+                                "in this quiz. Please try again."
+                            )
+
+                        new_question_set.add(normalized_question)
+
+                    # =================================================
+                    # 5. SAVE QUIZ AND QUESTION HISTORY
+                    # =================================================
+
+                    st.session_state.ai_quiz_questions = questions
+
+                    st.session_state.used_ai_questions.extend(
+                        [q["question"] for q in questions]
+                    )
+
+                    st.session_state.ai_question_index = 0
+
+                    st.session_state.ai_quiz_score = 0
+
+                    st.session_state.ai_answer_checked = False
+
+                    st.session_state.ai_quiz_id += 1
+
+                    st.success("Your new AI quiz is ready!")
 
                     st.rerun()
 
-        st.markdown("---")
-        st.subheader("📊 Application Summary")
+                except Exception as e:
 
-        application_df = pd.DataFrame(
-            st.session_state.applications
-        )
+                    st.error(
+                        f"Unable to generate quiz: {e}"
+                    )
 
-        st.dataframe(
-            application_df,
-            use_container_width=True,
-            hide_index=True
-        )
+    # =====================================================
+    # 6. DISPLAY QUIZ
+    # =====================================================
 
-    else:
+    questions = st.session_state.ai_quiz_questions
 
-        st.info("No applications added yet.")
+    if questions:
+
+        index = st.session_state.ai_question_index
+
+        # =================================================
+        # CURRENT QUESTION
+        # =================================================
+
+        if index < len(questions):
+
+            q = questions[index]
+
+            st.divider()
+
+            st.subheader(
+                f"Question {index + 1} of {len(questions)}"
+            )
+
+            st.progress(
+                (index + 1) / len(questions)
+            )
+
+            st.markdown(
+                f"### {q['question']}"
+            )
+
+            # ANSWER OPTIONS
+            selected = st.radio(
+                "Choose your answer:",
+
+                q["options"],
+
+                index=None,
+
+                key=(
+                    f"ai_answer_"
+                    f"{st.session_state.ai_quiz_id}_{index}"
+                ),
+
+                disabled=st.session_state.ai_answer_checked
+            )
+
+            # =================================================
+            # CHECK ANSWER
+            # =================================================
+
+            if not st.session_state.ai_answer_checked:
+
+                if st.button(
+                    "Check Answer",
+                    use_container_width=True
+                ):
+
+                    if selected is None:
+
+                        st.warning(
+                            "Please select an option."
+                        )
+
+                    else:
+
+                        st.session_state.ai_answer_checked = True
+
+                        if selected == q["correct_answer"]:
+
+                            st.session_state.ai_quiz_score += 1
+
+                        st.rerun()
+
+            # =================================================
+            # SHOW ANSWER AND EXPLANATION
+            # =================================================
+
+            if st.session_state.ai_answer_checked:
+
+                if selected == q["correct_answer"]:
+
+                    st.success("Correct answer! 🎉")
+
+                else:
+
+                    st.error("Incorrect answer.")
+
+                    st.info(
+                        f"Correct Answer: {q['correct_answer']}"
+                    )
+
+                st.write("**Explanation:**")
+
+                st.write(q["explanation"])
+
+                st.write(
+                    f"**Current Score:** "
+                    f"{st.session_state.ai_quiz_score}/"
+                    f"{index + 1}"
+                )
+
+                # NEXT QUESTION
+                if st.button(
+                    "Next Question ➜",
+                    use_container_width=True
+                ):
+
+                    st.session_state.ai_question_index += 1
+
+                    st.session_state.ai_answer_checked = False
+
+                    st.rerun()
+
+        # =================================================
+        # 7. FINAL QUIZ RESULTS
+        # =================================================
+
+        else:
+
+            st.divider()
+
+            st.title("🏆 Quiz Completed!")
+
+            score = st.session_state.ai_quiz_score
+
+            total = len(questions)
+
+            percentage = (score / total) * 100
+
+            col1, col2 = st.columns(2)
+
+            with col1:
+
+                st.metric(
+                    "Your Score",
+                    f"{score}/{total}"
+                )
+
+            with col2:
+
+                st.metric(
+                    "Accuracy",
+                    f"{percentage:.1f}%"
+                )
+
+            st.progress(
+                int(percentage)
+            )
+
+            if percentage >= 80:
+
+                st.success(
+                    "Excellent performance! 🌟"
+                )
+
+            elif percentage >= 50:
+
+                st.info(
+                    "Good work! Keep practising."
+                )
+
+            else:
+
+                st.warning(
+                    "Keep learning and try again!"
+                )
+
+            st.divider()
+
+            st.write(
+                "Your next quiz will generate fresh questions."
+            )
+
+            if st.button(
+                "🔄 Generate Another Quiz",
+                use_container_width=True
+            ):
+
+                st.session_state.ai_quiz_questions = []
+
+                st.session_state.ai_question_index = 0
+
+                st.session_state.ai_quiz_score = 0
+
+                st.session_state.ai_answer_checked = False
+
+                st.rerun()
+
+
+
 
 
 # =========================================================
@@ -2181,10 +3368,17 @@ elif page == "Analytics":
 
     st.title("📈 Analytics Dashboard")
 
+    # =====================================================
+    # 1. SUMMARY CARDS
+    # =====================================================
+
     col1, col2, col3 = st.columns(3)
 
     with col1:
-        st.metric("Total Internships", len(internships))
+        st.metric(
+            "Total Internships",
+            len(internships)
+        )
 
     with col2:
         st.metric(
@@ -2199,7 +3393,12 @@ elif page == "Analytics":
         )
 
     st.markdown("---")
-    st.subheader("Internships by Domain")
+
+    # =====================================================
+    # 2. INTERNSHIPS BY DOMAIN
+    # =====================================================
+
+    st.subheader("📊 Internships by Domain")
 
     domain_counts = (
         internships["Domain"]
@@ -2215,18 +3414,64 @@ elif page == "Analytics":
         y="Count",
         title="Internships by Domain",
         color="Domain",
-        color_discrete_sequence=px.colors.sequential.Purples
+        color_discrete_sequence=[
+            "#A855F7",
+            "#06B6D4",
+            "#F59E0B",
+            "#22C55E",
+            "#EC4899"
+        ],
+        text="Count"
     )
 
     fig.update_layout(
         paper_bgcolor="#11172B",
         plot_bgcolor="#11172B",
-        font_color="white"
+        font=dict(
+            color="#FFFFFF",
+            size=13
+        ),
+        title_font=dict(
+            color="#C4B5FD",
+            size=20
+        ),
+        legend=dict(
+            font=dict(color="#FFFFFF")
+        ),
+        xaxis=dict(
+            title="Domain",
+            title_font=dict(color="#C4B5FD"),
+            tickfont=dict(color="#FFFFFF"),
+            gridcolor="#374151"
+        ),
+        yaxis=dict(
+            title="Number of Internships",
+            title_font=dict(color="#C4B5FD"),
+            tickfont=dict(color="#FFFFFF"),
+            gridcolor="#374151"
+        )
     )
 
-    st.plotly_chart(fig, use_container_width=True)
+    fig.update_traces(
+        marker_line_width=1,
+        opacity=0.95,
+        textposition="outside",
+        textfont=dict(
+            color="#FFFFFF",
+            size=13
+        )
+    )
 
-    st.subheader("Internships by Work Mode")
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
+
+    # =====================================================
+    # 3. INTERNSHIPS BY WORK MODE
+    # =====================================================
+
+    st.subheader("🌐 Internships by Work Mode")
 
     mode_counts = (
         internships["Work Mode"]
@@ -2241,19 +3486,57 @@ elif page == "Analytics":
         names="Work Mode",
         values="Count",
         title="Work Mode Distribution",
-        color_discrete_sequence=px.colors.sequential.Purples
+        color_discrete_sequence=[
+            "#A855F7",
+            "#06B6D4",
+            "#F59E0B"
+        ],
+        hole=0.45
     )
 
     fig2.update_layout(
         paper_bgcolor="#11172B",
-        font_color="white"
+        plot_bgcolor="#11172B",
+        font=dict(
+            color="#FFFFFF",
+            size=13
+        ),
+        title_font=dict(
+            color="#C4B5FD",
+            size=20
+        ),
+        legend=dict(
+            font=dict(color="#FFFFFF")
+        )
     )
 
-    st.plotly_chart(fig2, use_container_width=True)
+    fig2.update_traces(
+        textposition="inside",
+        textinfo="percent+label",
+        textfont=dict(
+            color="#FFFFFF",
+            size=13
+        ),
+        marker=dict(
+            line=dict(
+                color="#11172B",
+                width=2
+            )
+        )
+    )
+
+    st.plotly_chart(
+        fig2,
+        use_container_width=True
+    )
+
+    # =====================================================
+    # 4. APPLICATION STATUS
+    # =====================================================
+
+    st.subheader("📋 Application Status")
 
     if st.session_state.applications:
-
-        st.subheader("Application Status")
 
         application_df = pd.DataFrame(
             st.session_state.applications
@@ -2265,7 +3548,10 @@ elif page == "Analytics":
             .reset_index()
         )
 
-        status_counts.columns = ["Status", "Count"]
+        status_counts.columns = [
+            "Status",
+            "Count"
+        ]
 
         fig3 = px.bar(
             status_counts,
@@ -2273,28 +3559,368 @@ elif page == "Analytics":
             y="Count",
             title="Application Status Distribution",
             color="Status",
-            color_discrete_sequence=px.colors.sequential.Purples
+            color_discrete_sequence=[
+                "#A855F7",
+                "#06B6D4",
+                "#F59E0B",
+                "#22C55E",
+                "#EC4899"
+            ],
+            text="Count"
         )
 
         fig3.update_layout(
             paper_bgcolor="#11172B",
             plot_bgcolor="#11172B",
-            font_color="white"
+            font=dict(
+                color="#FFFFFF",
+                size=13
+            ),
+            title_font=dict(
+                color="#C4B5FD",
+                size=20
+            ),
+            legend=dict(
+                font=dict(color="#FFFFFF")
+            ),
+            xaxis=dict(
+                tickfont=dict(color="#FFFFFF"),
+                gridcolor="#374151"
+            ),
+            yaxis=dict(
+                tickfont=dict(color="#FFFFFF"),
+                gridcolor="#374151"
+            )
         )
 
-        st.plotly_chart(fig3, use_container_width=True)
+        fig3.update_traces(
+            textposition="outside",
+            textfont=dict(
+                color="#FFFFFF",
+                size=13
+            )
+        )
+
+        st.plotly_chart(
+            fig3,
+            use_container_width=True
+        )
+
+    else:
+
+        st.info(
+            "No applications available for analytics yet. "
+            "Add internships to your Application Tracker "
+            "to view application statistics."
+        )
 
 
 # =========================================================
-# 22. SIDEBAR FOOTER
+# APPLICATION TRACKER
 # =========================================================
 
-st.sidebar.markdown("---")
+elif page == "Application Tracker":
 
-st.sidebar.caption(
-    "Built with Python, Streamlit and Scikit-learn"
-)
+   
 
-st.sidebar.caption(
-    "InternAlign AI | Student Project"
-)
+    st.title("📬 Application Tracker")
+
+    st.write(
+        "Automatically detect potential internship application "
+        "updates from your Gmail inbox and save them to Supabase."
+    )
+
+    user_id = st.session_state.user_id
+
+
+    # -----------------------------------------------------
+    # INDIVIDUAL GMAIL CONNECTION
+    # -----------------------------------------------------
+
+    st.subheader("📧 Connect Your Gmail")
+
+    google_config = st.secrets["google"]
+
+    # Handle Google's authorization response
+    if "code" in st.query_params:
+
+        try:
+            returned_state = st.query_params.get("state")
+
+            if returned_state != st.session_state.get(
+                "google_oauth_state"
+            ):
+                raise ValueError("Invalid OAuth state.")
+
+            token_json = exchange_authorization_code(
+                google_config["CLIENT_ID"],
+                google_config["CLIENT_SECRET"],
+                google_config["REDIRECT_URI"],
+                returned_state,
+                st.query_params["code"]
+            )
+
+            encrypted_token = encrypt_token(
+                token_json,
+                google_config["ENCRYPTION_KEY"]
+            )
+
+            st.session_state.supabase_client.table(
+                "gmail_connections"
+            ).upsert(
+                {
+                    "user_id": user_id,
+                    "encrypted_token": encrypted_token
+                },
+                on_conflict="user_id"
+            ).execute()
+
+            st.session_state.gmail_connected = True
+            st.session_state.pop("google_oauth_state", None)
+
+            st.query_params.clear()
+
+            st.success("Your Gmail account is connected!")
+            st.rerun()
+
+        except Exception as error:
+
+            st.error(f"Gmail connection failed: {error}")
+
+    # Connect Gmail button
+    if st.button("🔗 Connect Gmail"):
+
+        try:
+            authorization_url, oauth_state = (
+                get_google_authorization_url(
+                    google_config["CLIENT_ID"],
+                    google_config["CLIENT_SECRET"],
+                    google_config["REDIRECT_URI"]
+                )
+            )
+
+            st.session_state.google_oauth_state = oauth_state
+
+            st.link_button(
+                "Continue with Google",
+                authorization_url,
+                use_container_width=True
+            )
+
+        except Exception as error:
+
+            st.error(f"Could not start Gmail connection: {error}")
+
+
+    # -----------------------------------------------------
+    # TEST SUPABASE CONNECTION
+    # -----------------------------------------------------
+
+    if st.button("🔍 Test Supabase Connection"):
+
+        try:
+            response = (
+                st.session_state.supabase_client
+                .table("applications")
+                .select("id")
+                .limit(1)
+                .execute()
+            )
+
+            st.success("Supabase connection successful!")
+
+        except Exception as error:
+
+            st.error(
+                f"Supabase connection failed: {error}"
+            )
+
+    st.divider()
+
+    # -----------------------------------------------------
+    # GMAIL SYNC BUTTON
+    # -----------------------------------------------------
+
+    
+    # -----------------------------------------------------
+    # GMAIL SYNC - INDIVIDUAL USER
+    # -----------------------------------------------------
+
+    if st.button("🔄 Sync Gmail", use_container_width=True):
+
+        try:
+
+            google_config = st.secrets["google"]
+
+            # Get this user's Gmail connection
+            connection = (
+                st.session_state.supabase_client
+                .table("gmail_connections")
+                .select("encrypted_token")
+                .eq("user_id", user_id)
+                .limit(1)
+                .execute()
+            )
+
+            if not connection.data:
+
+                st.warning(
+                    "Please connect your Gmail account first."
+                )
+
+            else:
+
+                encrypted_token = connection.data[0][
+                    "encrypted_token"
+                ]
+
+                # Decrypt this user's Gmail credentials
+                credentials = get_user_credentials(
+                    encrypted_token,
+                    google_config["ENCRYPTION_KEY"]
+                )
+
+                # Detect emails from this user's inbox
+                detected = detect_applications_for_user(
+                    credentials
+                )
+
+                # Save refreshed credentials if necessary
+                updated_token = encrypt_token(
+                    credentials.to_json(),
+                    google_config["ENCRYPTION_KEY"]
+                )
+
+                st.session_state.supabase_client.table(
+                    "gmail_connections"
+                ).update({
+                    "encrypted_token": updated_token
+                }).eq("user_id", user_id).execute()
+
+                # Get existing records
+                response = (
+                    st.session_state.supabase_client
+                    .table("applications")
+                    .select("notes")
+                    .eq("user_id", user_id)
+                    .execute()
+                )
+
+                saved_ids = set()
+
+                for row in response.data or []:
+
+                    note = row.get("notes") or ""
+
+                    if "GMAIL_MESSAGE_ID:" in note:
+
+                        message_id = (
+                            note.split("GMAIL_MESSAGE_ID:")[-1]
+                            .split()[0]
+                        )
+
+                        saved_ids.add(message_id)
+
+                # Prepare new records
+                records = []
+
+                for item in detected:
+
+                    if item["email_id"] in saved_ids:
+                        continue
+
+                    records.append({
+
+                        "user_id": user_id,
+                        "company": "Email update",
+                        "role": (
+                            item["subject"]
+                            or "Unidentified update"
+                        ),
+                        "status": item["status"],
+                        "applied_date": None,
+
+                        "notes": (
+                            "Detected from Gmail. Please review. "
+                            "Sender: " + item["sender"] +
+                            " | Email date: " + item["date"] +
+                            " | GMAIL_MESSAGE_ID:" + item["email_id"]
+                        )
+
+                    })
+
+                # Save new records
+                if records:
+
+                    st.session_state.supabase_client.table(
+                        "applications"
+                    ).insert(records).execute()
+
+                st.success(
+                    f"Gmail sync complete! "
+                    f"{len(detected)} emails checked and "
+                    f"{len(records)} new records saved."
+                )
+
+        except Exception as error:
+
+            st.error(
+                f"Gmail sync failed: {error}"
+            )
+
+
+    # -----------------------------------------------------
+    # LOAD SAVED APPLICATIONS
+    # -----------------------------------------------------
+
+    st.divider()
+
+    st.subheader("📋 Saved Application Updates")
+
+    try:
+
+        response = (
+            st.session_state.supabase_client
+            .table("applications")
+            .select("*")
+            .eq("user_id", user_id)
+            .order("created_at", desc=True)
+            .execute()
+        )
+
+        saved_applications = response.data or []
+
+        if saved_applications:
+
+            application_df = pd.DataFrame(
+                saved_applications
+            )
+
+            st.metric(
+                "Total Saved Records",
+                len(application_df)
+            )
+
+            st.dataframe(
+                application_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.info(
+                "Gmail records are potential application updates. "
+                "Review the email details before treating them "
+                "as confirmed applications."
+            )
+
+        else:
+
+            st.info(
+                "No saved records yet. Click Sync Gmail to begin."
+            )
+
+    except Exception as error:
+
+        st.error(
+            f"Could not load saved applications: {error}"
+        )

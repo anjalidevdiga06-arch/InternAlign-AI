@@ -1,0 +1,9 @@
+streamlit
+pandas
+plotly
+pymupdf
+reportlab
+scikit-learn
+google-genai
+ollama
+supabase
