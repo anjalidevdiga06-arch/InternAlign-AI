@@ -5,3 +5,6 @@ plotly
 PyMuPDF
 reportlab
 scikit-learn
+requests
+ollama
+supabase
