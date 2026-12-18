@@ -264,6 +264,7 @@ def rank_internships(
         work_mode_match = (
             100
             if student_mode == "any"
+            or internship_mode == "any"
             or internship_mode == student_mode
             else 0
         )
@@ -310,6 +311,12 @@ def rank_internships(
             "title": internship.get("title", "Internship"),
 
             "company": internship.get("company", "Unknown"),
+
+            "location": internship.get("location", ""),
+
+            "apply_url": internship.get("apply_url", ""),
+
+            "source": internship.get("source", "Not specified"),
 
             "match_percentage": round(combined_score, 2),
 

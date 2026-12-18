@@ -2,3 +2,8 @@
 __pycache__/
 *.pyc
 .env
+google_auth/
+.streamlit/
+token.json
+credentials.json
+*.token

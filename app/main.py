@@ -7,6 +7,7 @@
 # =========================================================
 
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import plotly.express as px
 import fitz
@@ -14,8 +15,8 @@ import re
 import io
 import random
 import json
+import time
 import ollama
-import requests
 from supabase import create_client
 from datetime import datetime
 from xml.sax.saxutils import escape
@@ -37,14 +38,20 @@ from modules.recommendation_engine import (
 )
 
 from modules.ml_model import predict_suitability
-from modules.gmail_tracker import detect_applications_for_user
-from modules.gmail_oauth import (
-    get_google_authorization_url,
-    exchange_authorization_code,
-    encrypt_token,
-    get_user_credentials,
+from modules.internship_sources import (
+    DOMAIN_OPTIONS,
+    GREENHOUSE_BOARDS,
+    LEVER_SITES,
+    MAX_LISTING_AGE_DAYS,
+    combine_internship_sources,
+    fetch_greenhouse_internships,
+    fetch_lever_internships,
+    filter_recent_internships,
+    filter_internships_by_core_fields,
+    fetch_adzuna_internships,
+    fetch_jobicy_internships,
+    hide_unavailable_columns,
 )
-from urllib.parse import urlparse
 # =========================================================
 # PAGE CONFIGURATION
 # =========================================================
@@ -65,6 +72,11 @@ if "supabase_client" not in st.session_state:
         st.secrets["SUPABASE_URL"],
         st.secrets["SUPABASE_KEY"]
     )
+
+EMAIL_REDIRECT_URL = st.secrets.get(
+    "APP_URL",
+    "http://localhost:8501"
+)
 
 
 # =========================================================
@@ -205,12 +217,59 @@ if st.session_state.password_recovery_error:
     st.session_state.password_recovery_error = None
 
 
+signup_token_hash = st.query_params.get("token_hash")
+signup_confirmation_type = st.query_params.get("type")
+
+if signup_confirmation_type == "signup":
+    if signup_token_hash:
+        try:
+            response = st.session_state.supabase_client.auth.verify_otp(
+                {
+                    "token_hash": signup_token_hash,
+                    "type": "signup",
+                }
+            )
+
+            if response.user is None:
+                raise ValueError(
+                    "The email confirmation did not return a user."
+                )
+
+            if response.session is not None:
+                st.session_state.authenticated = True
+                st.session_state.user_id = response.user.id
+                st.session_state.user_email = response.user.email
+                st.success("Email verified. You are now signed in.")
+            else:
+                st.session_state.email_confirmation_notice = (
+                    "Email verified. Please log in to continue."
+                )
+
+        except Exception as error:
+            st.session_state.email_confirmation_error = str(error)
+        finally:
+            st.query_params.clear()
+    else:
+        st.session_state.email_confirmation_notice = (
+            "Email confirmed. Please log in to continue."
+        )
+        st.query_params.clear()
+
+
 # =========================================================
 # USER LOGIN AND REGISTRATION
 # =========================================================
 
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
+
+if "pending_confirmation_email" not in st.session_state:
+    st.session_state.pending_confirmation_email = None
+
+if "pending_confirmation_expires_at" not in st.session_state:
+    st.session_state.pending_confirmation_expires_at = None
+
+SIGNUP_OTP_TTL_SECONDS = 120
 
 
 if not st.session_state.authenticated:
@@ -228,6 +287,23 @@ if not st.session_state.authenticated:
     # =====================================================
 
     with login_tab:
+
+        confirmation_notice = st.session_state.pop(
+            "email_confirmation_notice",
+            None
+        )
+        if confirmation_notice:
+            st.success(confirmation_notice)
+
+        confirmation_error = st.session_state.pop(
+            "email_confirmation_error",
+            None
+        )
+        if confirmation_error:
+            st.error(
+                "Email verification failed. The link may have expired or "
+                f"already been used. Details: {confirmation_error}"
+            )
 
         with st.form("login_form"):
 
@@ -263,17 +339,45 @@ if not st.session_state.authenticated:
                         )
                     )
 
-                    st.session_state.authenticated = True
-                    st.session_state.user_id = response.user.id
-                    st.session_state.user_email = response.user.email
+                    user = response.user
+                    if user is None:
+                        st.error("Login failed: Supabase returned no user.")
+                    elif not (
+                        user.email_confirmed_at or user.confirmed_at
+                    ):
+                        if response.session is not None:
+                            st.session_state.supabase_client.auth.sign_out()
+                        st.warning(
+                            "Please verify your email using the link we sent "
+                            "before logging in. You can resend it below."
+                        )
+                    else:
+                        st.session_state.authenticated = True
+                        st.session_state.user_id = user.id
+                        st.session_state.user_email = user.email
 
-                    st.success("Login successful!")
+                        st.success("Login successful!")
 
-                    st.rerun()
+                        st.rerun()
 
             except Exception as e:
 
-                st.error(f"Login failed: {e}")
+                error_message = str(e)
+                normalized_error = error_message.casefold()
+                if "email not confirmed" in normalized_error:
+                    st.error(
+                        "Please verify your email using the confirmation "
+                        "link before logging in."
+                    )
+                elif "invalid login credentials" in normalized_error:
+                    st.error(
+                        "Email or password was rejected. If you recently "
+                        "reset your password, clear any saved password and "
+                        "type the new one manually. If it still fails, "
+                        "request a fresh reset link and choose a new password."
+                    )
+                else:
+                    st.error(f"Login failed: {error_message}")
 
 
         # =================================================
@@ -307,7 +411,8 @@ if not st.session_state.authenticated:
                 try:
 
                     st.session_state.supabase_client.auth.reset_password_for_email(
-                        recovery_email.strip()
+                        recovery_email.strip(),
+                        options={"redirect_to": EMAIL_REDIRECT_URL}
                     )
 
                     st.success(
@@ -330,9 +435,21 @@ if not st.session_state.authenticated:
 
         st.write("Didn't receive the confirmation email?")
 
-        if st.button("Resend Confirmation Email"):
+        with st.form("resend_confirmation_form"):
 
-            if not login_email:
+            resend_email = st.text_input(
+                "Email address",
+                key="resend_confirmation_email"
+            )
+
+            resend_button = st.form_submit_button(
+                "Resend Confirmation Email",
+                use_container_width=True
+            )
+
+        if resend_button:
+
+            if not resend_email.strip():
 
                 st.warning("Please enter your email address first.")
 
@@ -340,18 +457,29 @@ if not st.session_state.authenticated:
 
                 try:
 
+                    confirmation_requested_at = time.time()
                     st.session_state.supabase_client.auth.resend(
                         {
                             "type": "signup",
-                            "email": login_email.strip(),
+                            "email": resend_email.strip(),
                             "options": {
-                                "email_redirect_to": "http://localhost:8501"
+                                "email_redirect_to": EMAIL_REDIRECT_URL
                             }
                         }
                     )
 
-                    st.success(
-                        "Confirmation email sent! Check your inbox."
+                    st.session_state.pending_confirmation_email = (
+                        resend_email.strip()
+                    )
+                    st.session_state.pending_confirmation_expires_at = (
+                        confirmation_requested_at + SIGNUP_OTP_TTL_SECONDS
+                    )
+                    st.info(
+                        "Supabase accepted the confirmation request, but "
+                        "delivery is not confirmed. Check Inbox, Spam, "
+                        "Promotions, and All Mail. The code expires after "
+                        "2 minutes; if it is still missing, check your SMTP "
+                        "provider's delivery logs."
                     )
 
                 except Exception as e:
@@ -408,12 +536,16 @@ if not st.session_state.authenticated:
 
                 try:
 
+                    confirmation_requested_at = time.time()
                     response = (
                         st.session_state.supabase_client
                         .auth.sign_up(
                             {
                                 "email": register_email.strip(),
-                                "password": register_password
+                                "password": register_password,
+                                "options": {
+                                    "email_redirect_to": EMAIL_REDIRECT_URL
+                                }
                             }
                         )
                     )
@@ -421,20 +553,47 @@ if not st.session_state.authenticated:
                     if response.user is not None:
 
                         if response.session is not None:
+                            st.session_state.supabase_client.auth.sign_out()
+                            st.error(
+                                "The account was created, but Supabase email "
+                                "confirmation is disabled. Enable Confirm "
+                                "email in Supabase Authentication settings "
+                                "before allowing new accounts to continue."
+                            )
 
-                            st.session_state.authenticated = True
-                            st.session_state.user_id = response.user.id
-                            st.session_state.user_email = response.user.email
-
-                            st.success("Account created successfully!")
-
-                            st.rerun()
+                        elif (
+                            response.user.email_confirmed_at is not None
+                            or response.user.confirmed_at is not None
+                        ):
+                            st.session_state.pending_confirmation_email = None
+                            st.session_state.pending_confirmation_expires_at = (
+                                None
+                            )
+                            st.info(
+                                "This email already has a confirmed account. "
+                                "Use the Login tab to sign in or reset your "
+                                "password."
+                            )
 
                         else:
 
-                            st.warning(
-                                "Account created, but no login session "
-                                "was returned. Please try logging in."
+                            st.info(
+                                "Account created. Supabase accepted the "
+                                "confirmation request, but delivery is not "
+                                "confirmed. Check Inbox, Spam, Promotions, "
+                                "and All Mail. Enter the 8-digit code from "
+                                "the email below. It expires in 2 minutes; "
+                                "request a new one if it expires. If no email "
+                                "arrives, check your SMTP "
+                                "provider's delivery logs or resend from "
+                                "the Login tab."
+                            )
+                            st.session_state.pending_confirmation_email = (
+                                register_email.strip()
+                            )
+                            st.session_state.pending_confirmation_expires_at = (
+                                confirmation_requested_at
+                                + SIGNUP_OTP_TTL_SECONDS
                             )
 
                     else:
@@ -446,6 +605,110 @@ if not st.session_state.authenticated:
                 except Exception as e:
 
                     st.error(f"Registration failed: {e}")
+
+        pending_confirmation_email = (
+            st.session_state.pending_confirmation_email
+        )
+        if pending_confirmation_email:
+            st.write(
+                f"Enter the confirmation code sent to "
+                f"{pending_confirmation_email}."
+            )
+
+            expires_at = st.session_state.pending_confirmation_expires_at
+            seconds_remaining = (
+                max(0, int(expires_at - time.time() + 0.999))
+                if expires_at is not None
+                else 0
+            )
+            components.html(
+                f"""
+                <div id="otp-countdown" role="timer" aria-live="polite"></div>
+                <script>
+                    let remainingSeconds = {seconds_remaining};
+                    const countdown = document.getElementById("otp-countdown");
+                    function renderCountdown() {{
+                        if (remainingSeconds <= 0) {{
+                            countdown.textContent =
+                                "Code expired. Request a new confirmation email.";
+                            return;
+                        }}
+                        const minutes = Math.floor(remainingSeconds / 60);
+                        const seconds = remainingSeconds % 60;
+                        countdown.textContent = "Code expires in "
+                            + String(minutes).padStart(2, "0") + ":"
+                            + String(seconds).padStart(2, "0");
+                        remainingSeconds -= 1;
+                    }}
+                    renderCountdown();
+                    const countdownInterval = window.setInterval(() => {{
+                        renderCountdown();
+                        if (remainingSeconds <= 0) {{
+                            window.clearInterval(countdownInterval);
+                        }}
+                    }}, 1000);
+                </script>
+                """,
+                height=32,
+            )
+
+            with st.form("verify_signup_code_form"):
+                confirmation_code = st.text_input(
+                    "Confirmation code",
+                    max_chars=8,
+                )
+                verify_code_button = st.form_submit_button(
+                    "Verify Email",
+                    use_container_width=True,
+                )
+
+            if verify_code_button:
+                code = confirmation_code.strip()
+                if expires_at is None or time.time() >= expires_at:
+                    st.warning(
+                        "This confirmation code has expired. Request a new "
+                        "confirmation email from the Login tab."
+                    )
+                elif len(code) != 8 or not code.isdigit():
+                    st.warning("Enter the 8-digit code from your email.")
+                else:
+                    try:
+                        verification = (
+                            st.session_state.supabase_client.auth.verify_otp(
+                                {
+                                    "email": pending_confirmation_email,
+                                    "token": code,
+                                    "type": "email",
+                                }
+                            )
+                        )
+
+                        if verification.user is None:
+                            raise ValueError(
+                                "Code verification did not return a user."
+                            )
+
+                        st.session_state.pending_confirmation_email = None
+                        st.session_state.pending_confirmation_expires_at = (
+                            None
+                        )
+                        if verification.session is not None:
+                            st.session_state.authenticated = True
+                            st.session_state.user_id = verification.user.id
+                            st.session_state.user_email = (
+                                verification.user.email
+                            )
+                            st.rerun()
+                        else:
+                            st.session_state.email_confirmation_notice = (
+                                "Email verified. Please log in to continue."
+                            )
+                            st.rerun()
+
+                    except Exception as error:
+                        st.error(
+                            f"Code verification failed: {error}"
+                        )
 
     st.stop()
 
@@ -1025,165 +1288,107 @@ if "resume_skills" not in st.session_state:
 # 4. DYNAMIC INTERNSHIP DATABASE
 # =========================================================
 
-@st.cache_data(ttl=3600)
-def load_internships():
+@st.cache_data(ttl=4 * 24 * 60 * 60)
+def load_internships(max_listing_age_days=MAX_LISTING_AGE_DAYS):
+    app_id = st.secrets.get("ADZUNA_APP_ID")
+    app_key = st.secrets.get("ADZUNA_APP_KEY")
+    live_records = []
+    source_errors = []
 
-    # Existing CSV is our backup
-    fallback_data = pd.read_csv("data/internships.csv")
-
-    try:
-
-        app_id = st.secrets["ADZUNA_APP_ID"]
-        app_key = st.secrets["ADZUNA_APP_KEY"]
-
-        url = (
-            "https://api.adzuna.com/v1/api/jobs/"
-            "in/search/1"
+    if not app_id or not app_key:
+        source_errors.append("Adzuna (credentials not configured)")
+    else:
+        adzuna_records, failed_searches = fetch_adzuna_internships(
+            app_id,
+            app_key,
+            max_days_old=max_listing_age_days,
+        )
+        live_records.extend(adzuna_records)
+        source_errors.extend(
+            f"Adzuna {search_term} search"
+            for search_term in failed_searches
         )
 
-        params = {
-            "app_id": app_id,
-            "app_key": app_key,
-            "results_per_page": 50,
-            "what": "internship",
-            "where": "India",
-            "content-type": "application/json"
-        }
+    jobicy_records, jobicy_errors = fetch_jobicy_internships()
+    live_records.extend(jobicy_records)
+    source_errors.extend(jobicy_errors)
 
-        response = requests.get(
-            url,
-            params=params,
-            timeout=20
+    greenhouse_records, greenhouse_errors = fetch_greenhouse_internships()
+    live_records.extend(greenhouse_records)
+    source_errors.extend(greenhouse_errors)
+
+    lever_records, lever_errors = fetch_lever_internships()
+    live_records.extend(lever_records)
+    source_errors.extend(lever_errors)
+
+    return (
+        combine_internship_sources(live_records),
+        source_errors,
+    )
+
+
+
+
+internships, internship_source_errors = load_internships(
+    MAX_LISTING_AGE_DAYS
+)
+internships = filter_recent_internships(internships)
+internships = filter_internships_by_core_fields(internships)
+
+
+def internship_table_view(data):
+    table_data = data.drop(
+        columns=["Monthly Stipend (INR)", "Salary Range"],
+        errors="ignore",
+    )
+    return hide_unavailable_columns(table_data)
+
+
+source_counts = internships["Source"].value_counts()
+if source_counts.empty:
+    st.caption(
+        "No recent listings currently meet the required stipend, skills/domain, "
+        "location, work-mode, and application-link fields."
+    )
+else:
+    st.caption(
+        "Current internship sources: "
+        + " | ".join(
+            f"{source}: {count}"
+            for source, count in source_counts.items()
         )
-
-        response.raise_for_status()
-
-        data = response.json()
-
-        jobs = data.get("results", [])
-
-        dynamic_records = []
-
-        skill_keywords = [
-            "Python", "Java", "C", "C++", "SQL",
-            "HTML", "CSS", "JavaScript", "React",
-            "Machine Learning", "Deep Learning",
-            "TensorFlow", "PyTorch", "Pandas",
-            "NumPy", "Excel", "Power BI", "AWS",
-            "Cloud", "Data Analysis", "NLP"
-        ]
-
-        for job in jobs:
-
-            title = job.get("title", "")
-            description = job.get("description", "")
-
-            combined_text = (
-                title + " " + description
-            ).lower()
-
-            # Keep internship-related listings only
-            if not any(word in combined_text for word in [
-                "intern", "internship", "trainee"
-            ]):
-                continue
-
-            company_data = job.get("company", {})
-
-            company = company_data.get(
-                "display_name", "Not specified"
-            )
-
-            location_data = job.get("location", {})
-
-            location = location_data.get(
-                "display_name", "India"
-            )
-
-            matched_skills = [
-                skill for skill in skill_keywords
-                if skill.lower() in combined_text
-            ]
-
-            if any(word in combined_text for word in [
-                "machine learning", "deep learning",
-                "artificial intelligence", " ai "
-            ]):
-                domain = "AI/ML"
-
-            elif any(word in combined_text for word in [
-                "data science", "data analyst",
-                "data analytics"
-            ]):
-                domain = "Data Science"
-
-            elif any(word in combined_text for word in [
-                "web developer", "frontend",
-                "backend", "react"
-            ]):
-                domain = "Web Development"
-
-            elif any(word in combined_text for word in [
-                "cloud", "aws", "azure"
-            ]):
-                domain = "Cloud"
-
-            else:
-                domain = "Software Development"
-
-            if "remote" in combined_text:
-                work_mode = "Remote"
-
-            elif "hybrid" in combined_text:
-                work_mode = "Hybrid"
-
-            else:
-                work_mode = "On-site"
-
-            dynamic_records.append({
-
-                "Company": company,
-                "Role": title,
-                "Skills": ", ".join(matched_skills),
-                "Domain": domain,
-                "Work Mode": work_mode,
-
-                # Adzuna salary is not assumed to be
-                # a monthly internship stipend.
-                "Stipend": 0,
-
-                "Experience Level": "Beginner",
-                "Eligible Degree": "Any",
-                "Eligible Year": "Any",
-
-                "Location": location,
-                "Apply URL": job.get("redirect_url", ""),
-                "Posted Date": job.get("created", ""),
-                "Source": "Adzuna"
-
-            })
-
-        if dynamic_records:
-
-            return pd.DataFrame(dynamic_records)
-
-        return fallback_data
-
-    except Exception as error:
-
-        st.warning(
-            "Live internship data is currently unavailable. "
-            "Showing the saved sample dataset instead."
-        )
-
-        return fallback_data
-
-
-
-
-internships = load_internships()
-
-st.write("Internship source:", internships["Source"].iloc[0] if "Source" in internships.columns else "Sample CSV")
+    )
+st.caption(
+    f"Showing listings posted within the last {MAX_LISTING_AGE_DAYS} days. "
+    "Only listings with a numeric source-stated stipend amount, "
+    "skills/domain, location, "
+    "and application link are shown. Stipend is displayed as the source reports it. "
+    "Unstated work mode is labeled Any; "
+    "columns with no available data are hidden. "
+    "Application deadlines are shown when provided; otherwise, verify "
+    "availability on the application page."
+)
+employer_boards = [
+    f"{company} (Greenhouse)"
+    for company, _ in GREENHOUSE_BOARDS
+] + [
+    f"{company} (Lever)"
+    for company, _ in LEVER_SITES
+]
+st.caption("Direct employer boards checked: " + ", ".join(employer_boards))
+st.caption("Adzuna searches India; Jobicy now includes APAC remote internships.")
+st.markdown(
+    "Browse additional India internship listings on "
+    "[Internshala](https://internshala.com/internships/). Its site terms "
+    "restrict copying or retransmitting listing content, so listings are "
+    "not imported without permission."
+)
+if internship_source_errors:
+    st.warning(
+        "Some live internship sources could not be loaded "
+        f"({', '.join(internship_source_errors)}). "
+        "Available listings from other sources are still shown."
+    )
 
 
 # Convert DataFrame rows into the format
@@ -1198,11 +1403,15 @@ for _, row in internships.iterrows():
         "title": row["Role"],
         "company": row["Company"],
 
-        "skills": [
-            skill.strip()
-            for skill in str(row["Skills"]).split(",")
-            if skill.strip()
-        ],
+        "skills": (
+            []
+            if row["Skills"] == "Not stated by source"
+            else [
+                skill.strip()
+                for skill in str(row["Skills"]).split(",")
+                if skill.strip()
+            ]
+        ),
 
         "domain": row["Domain"],
         "work_mode": row["Work Mode"],
@@ -1213,7 +1422,7 @@ for _, row in internships.iterrows():
         "location": row.get("Location", ""),
         "apply_url": row.get("Apply URL", ""),
         "posted_date": row.get("Posted Date", ""),
-        "source": row.get("Source", "Sample CSV")
+        "source": row.get("Source", "Not specified")
 
     })
 
@@ -1686,13 +1895,14 @@ pages = [
     "Project Matching",
     "Learning Roadmap",
     "Interview Preparation",
-    "Application Tracker",
     "Analytics"
 ]
 
 page = st.sidebar.radio(
     "Navigation",
-    pages
+    pages,
+    index=0,
+    key="selected_page",
 )
 
 st.sidebar.markdown("---")
@@ -1861,15 +2071,30 @@ if page == "Dashboard":
     st.subheader("📌 Available Internship Opportunities")
 
     st.dataframe(
-        internships,
+        internship_table_view(internships),
         use_container_width=True,
         hide_index=True
     )
-
     st.caption(
-        "These are sample demonstration internships, "
-        "not verified live vacancies."
+        "Skills Basis indicates whether skills came from the listing or were "
+        "inferred from its title/domain. Listings without a numeric source "
+        "stipend are excluded. Stipend currency and period are not converted; "
+        "degree/year and deadline details may still "
+        "be unavailable from the source."
     )
+
+    live_sources = [
+        source
+        for source in source_counts.index
+        if source.startswith(("Adzuna", "Jobicy", "Greenhouse", "Lever"))
+    ]
+    if live_sources:
+        st.caption(
+            f"Listings marked {', '.join(live_sources)} are live search results. "
+            "Only listings with a disclosed numeric stipend amount are shown."
+        )
+    else:
+        st.caption("No live internship listings are currently available.")
 
     st.info(
         "💡 Tip: Complete your student profile and add your skills "
@@ -1884,6 +2109,7 @@ if page == "Dashboard":
 elif page == "My Profile":
 
     st.title("👤 Student Profile")
+    st.caption("All profile fields are required.")
 
     with st.form("profile_form"):
 
@@ -1898,8 +2124,8 @@ elif page == "My Profile":
         )
         phone = st.text_input(
             "Phone Number",
-             value=profile.get("phone", "")
-)
+            value=profile.get("phone", "")
+        )
 
         college = st.text_input(
             "College",
@@ -1907,7 +2133,8 @@ elif page == "My Profile":
         )
 
         degree_options = [
-            "B.E", "B.Tech", "B.Sc", "BCA", "MCA", "Other"
+            "Select degree", "B.E", "B.Tech", "B.Sc", "BCA", "MCA",
+            "Other"
         ]
 
         degree = st.selectbox(
@@ -1926,6 +2153,7 @@ elif page == "My Profile":
         )
 
         year_options = [
+            "Select current year",
             "1st Year", "2nd Year", "3rd Year", "4th Year"
         ]
 
@@ -1940,6 +2168,7 @@ elif page == "My Profile":
         )
 
         experience_options = [
+            "Select experience level",
             "Beginner", "Intermediate", "Advanced"
         ]
 
@@ -1960,7 +2189,11 @@ elif page == "My Profile":
             "CGPA",
             min_value=0.0,
             max_value=10.0,
-            value=float(profile.get("cgpa", 0.0)),
+            value=(
+                float(profile["cgpa"])
+                if profile.get("cgpa") is not None
+                else None
+            ),
             step=0.1
         )
 
@@ -1969,7 +2202,13 @@ elif page == "My Profile":
             value=profile.get("location", "")
         )
 
-        work_modes = ["Any", "Remote", "Hybrid", "On-site"]
+        work_modes = [
+            "Select preferred work mode",
+            "Any",
+            "Remote",
+            "Hybrid",
+            "On-site",
+        ]
 
         work_mode = st.selectbox(
             "Preferred Work Mode",
@@ -1987,69 +2226,87 @@ elif page == "My Profile":
             default=profile.get("skills", [])
         )
 
-        domain_options = [
-            "AI/ML", "Data Science",
-            "Web Development", "Cloud"
-        ]
-
         interests = st.multiselect(
             "Career Interests",
-            domain_options,
+            DOMAIN_OPTIONS,
             default=profile.get("interests", [])
         )
 
         submitted = st.form_submit_button("Save Profile")
 
-        
         if submitted:
 
-            try:
+            missing_fields = []
+            required_text_fields = {
+                "Full Name": name,
+                "Email": email,
+                "Phone Number": phone,
+                "College": college,
+                "Branch": branch,
+                "Preferred Location": location,
+            }
+            missing_fields.extend(
+                label
+                for label, value in required_text_fields.items()
+                if not value.strip()
+            )
 
-                profile_data = {
-                    "user_id": st.session_state.user_id,
-                    "name": name,
-                    "email": email,
-                    "phone": phone,
-                    "college": college,
-                    "degree": degree,
-                    "branch": branch,
-                    "year": year,
-                    "experience_level": experience_level,
-                    "cgpa": cgpa,
-                    "location": location,
-                    "work_mode": work_mode,
-                    "skills": skills,
-                    "interests": interests
-                }
+            if degree == "Select degree":
+                missing_fields.append("Degree")
+            if year == "Select current year":
+                missing_fields.append("Current Year")
+            if experience_level == "Select experience level":
+                missing_fields.append("Experience Level")
+            if cgpa is None:
+                missing_fields.append("CGPA")
+            if work_mode == "Select preferred work mode":
+                missing_fields.append("Preferred Work Mode")
+            if not skills:
+                missing_fields.append("Skills")
+            if not interests:
+                missing_fields.append("Career Interests")
 
-                st.session_state.supabase_client.table(
-                    "profiles"
-                ).upsert(
-                    profile_data,
-                    on_conflict="user_id"
-                ).execute()
+            if missing_fields:
+                st.error(
+                    "Complete all required fields before saving: "
+                    + ", ".join(missing_fields)
+                    + "."
+                )
 
-                st.session_state.student_profile = {
-                    "name": name,
-                    "email": email,
-                    "phone": phone,
-                    "college": college,
-                    "degree": degree,
-                    "branch": branch,
-                    "year": year,
-                    "experience_level": experience_level,
-                    "cgpa": cgpa,
-                    "location": location,
-                    "work_mode": work_mode,
-                    "skills": skills,
-                    "interests": interests
-                }
+            else:
+                try:
 
-                st.success("Profile saved successfully!")
+                    profile_data = {
+                        "user_id": st.session_state.user_id,
+                        "name": name.strip(),
+                        "email": email.strip(),
+                        "phone": phone.strip(),
+                        "college": college.strip(),
+                        "degree": degree,
+                        "branch": branch.strip(),
+                        "year": year,
+                        "experience_level": experience_level,
+                        "cgpa": cgpa,
+                        "location": location.strip(),
+                        "work_mode": work_mode,
+                        "skills": skills,
+                        "interests": interests
+                    }
 
-            except Exception as e:
+                    st.session_state.supabase_client.table(
+                        "profiles"
+                    ).upsert(
+                        profile_data,
+                        on_conflict="user_id"
+                    ).execute()
 
-                st.error(f"Unable to save profile: {e}")
+                    st.session_state.student_profile = profile_data
+
+                    st.success("Profile saved successfully!")
+
+                except Exception as e:
+
+                    st.error(f"Unable to save profile: {e}")
 
 
 
@@ -2148,11 +2405,11 @@ elif page == "Find Internships":
 
         selected_mode = st.selectbox(
             "Choose Work Mode",
-            ["All", "Remote", "Hybrid", "On-site"]
+            ["All", "Remote", "Hybrid", "On-site", "Any"]
         )
 
     min_stipend = st.number_input(
-        "Minimum Stipend (₹)",
+        "Minimum disclosed monthly stipend (₹)",
         min_value=0,
         value=0,
         step=1000
@@ -2182,9 +2439,12 @@ elif page == "Find Internships":
             filtered["Work Mode"] == selected_mode
         ]
 
-    filtered = filtered[
-        filtered["Stipend"] >= min_stipend
-    ]
+    if min_stipend > 0:
+        monthly_stipend = pd.to_numeric(
+            filtered["Monthly Stipend (INR)"],
+            errors="coerce",
+        )
+        filtered = filtered[monthly_stipend >= min_stipend]
 
     st.markdown("---")
     st.subheader("Matching Internships")
@@ -2194,7 +2454,7 @@ elif page == "Find Internships":
     if not filtered.empty:
 
         st.dataframe(
-            filtered,
+            internship_table_view(filtered),
             use_container_width=True,
             hide_index=True
         )
@@ -2229,6 +2489,12 @@ elif page == "AI Recommendations":
         st.warning(
             "Please add your skills in My Profile "
             "before generating recommendations."
+        )
+
+    elif internships.empty:
+
+        st.warning(
+            "No current internships meet the required listing details."
         )
 
     else:
@@ -2435,6 +2701,21 @@ elif page == "AI Recommendations":
                 </div>
                 """, unsafe_allow_html=True)
 
+                listing_details = [
+                    str(item.get("location", "")).strip(),
+                    f"Source: {item.get('source', 'Not specified')}",
+                ]
+                st.caption(" | ".join(
+                    detail for detail in listing_details if detail
+                ))
+                apply_url = str(item.get("apply_url", "")).strip()
+                if apply_url:
+                    st.link_button(
+                        "View listing / apply",
+                        apply_url,
+                        use_container_width=True,
+                    )
+
                 st.progress(score / 100)
 
                 st.subheader("🧠 Machine Learning Prediction")
@@ -2596,6 +2877,12 @@ elif page == "Skill Gap Analysis":
 
         st.warning("Please add your skills in My Profile.")
 
+    elif internships.empty:
+
+        st.warning(
+            "No current internships meet the required listing details."
+        )
+
     else:
 
         st.write("Your current skills:")
@@ -2655,6 +2942,12 @@ elif page == "What-if Simulator":
     if not student_skills:
 
         st.warning("Please add your skills in My Profile.")
+
+    elif internships.empty:
+
+        st.warning(
+            "No current internships meet the required listing details."
+        )
 
     else:
 
@@ -3610,317 +3903,5 @@ elif page == "Analytics":
 
         st.info(
             "No applications available for analytics yet. "
-            "Add internships to your Application Tracker "
-            "to view application statistics."
-        )
-
-
-# =========================================================
-# APPLICATION TRACKER
-# =========================================================
-
-elif page == "Application Tracker":
-
-   
-
-    st.title("📬 Application Tracker")
-
-    st.write(
-        "Automatically detect potential internship application "
-        "updates from your Gmail inbox and save them to Supabase."
-    )
-
-    user_id = st.session_state.user_id
-
-
-    # -----------------------------------------------------
-    # INDIVIDUAL GMAIL CONNECTION
-    # -----------------------------------------------------
-
-    st.subheader("📧 Connect Your Gmail")
-
-    google_config = st.secrets["google"]
-
-    # Handle Google's authorization response
-    if "code" in st.query_params:
-
-        try:
-            returned_state = st.query_params.get("state")
-
-            if returned_state != st.session_state.get(
-                "google_oauth_state"
-            ):
-                raise ValueError("Invalid OAuth state.")
-
-            token_json = exchange_authorization_code(
-                google_config["CLIENT_ID"],
-                google_config["CLIENT_SECRET"],
-                google_config["REDIRECT_URI"],
-                returned_state,
-                st.query_params["code"]
-            )
-
-            encrypted_token = encrypt_token(
-                token_json,
-                google_config["ENCRYPTION_KEY"]
-            )
-
-            st.session_state.supabase_client.table(
-                "gmail_connections"
-            ).upsert(
-                {
-                    "user_id": user_id,
-                    "encrypted_token": encrypted_token
-                },
-                on_conflict="user_id"
-            ).execute()
-
-            st.session_state.gmail_connected = True
-            st.session_state.pop("google_oauth_state", None)
-
-            st.query_params.clear()
-
-            st.success("Your Gmail account is connected!")
-            st.rerun()
-
-        except Exception as error:
-
-            st.error(f"Gmail connection failed: {error}")
-
-    # Connect Gmail button
-    if st.button("🔗 Connect Gmail"):
-
-        try:
-            authorization_url, oauth_state = (
-                get_google_authorization_url(
-                    google_config["CLIENT_ID"],
-                    google_config["CLIENT_SECRET"],
-                    google_config["REDIRECT_URI"]
-                )
-            )
-
-            st.session_state.google_oauth_state = oauth_state
-
-            st.link_button(
-                "Continue with Google",
-                authorization_url,
-                use_container_width=True
-            )
-
-        except Exception as error:
-
-            st.error(f"Could not start Gmail connection: {error}")
-
-
-    # -----------------------------------------------------
-    # TEST SUPABASE CONNECTION
-    # -----------------------------------------------------
-
-    if st.button("🔍 Test Supabase Connection"):
-
-        try:
-            response = (
-                st.session_state.supabase_client
-                .table("applications")
-                .select("id")
-                .limit(1)
-                .execute()
-            )
-
-            st.success("Supabase connection successful!")
-
-        except Exception as error:
-
-            st.error(
-                f"Supabase connection failed: {error}"
-            )
-
-    st.divider()
-
-    # -----------------------------------------------------
-    # GMAIL SYNC BUTTON
-    # -----------------------------------------------------
-
-    
-    # -----------------------------------------------------
-    # GMAIL SYNC - INDIVIDUAL USER
-    # -----------------------------------------------------
-
-    if st.button("🔄 Sync Gmail", use_container_width=True):
-
-        try:
-
-            google_config = st.secrets["google"]
-
-            # Get this user's Gmail connection
-            connection = (
-                st.session_state.supabase_client
-                .table("gmail_connections")
-                .select("encrypted_token")
-                .eq("user_id", user_id)
-                .limit(1)
-                .execute()
-            )
-
-            if not connection.data:
-
-                st.warning(
-                    "Please connect your Gmail account first."
-                )
-
-            else:
-
-                encrypted_token = connection.data[0][
-                    "encrypted_token"
-                ]
-
-                # Decrypt this user's Gmail credentials
-                credentials = get_user_credentials(
-                    encrypted_token,
-                    google_config["ENCRYPTION_KEY"]
-                )
-
-                # Detect emails from this user's inbox
-                detected = detect_applications_for_user(
-                    credentials
-                )
-
-                # Save refreshed credentials if necessary
-                updated_token = encrypt_token(
-                    credentials.to_json(),
-                    google_config["ENCRYPTION_KEY"]
-                )
-
-                st.session_state.supabase_client.table(
-                    "gmail_connections"
-                ).update({
-                    "encrypted_token": updated_token
-                }).eq("user_id", user_id).execute()
-
-                # Get existing records
-                response = (
-                    st.session_state.supabase_client
-                    .table("applications")
-                    .select("notes")
-                    .eq("user_id", user_id)
-                    .execute()
-                )
-
-                saved_ids = set()
-
-                for row in response.data or []:
-
-                    note = row.get("notes") or ""
-
-                    if "GMAIL_MESSAGE_ID:" in note:
-
-                        message_id = (
-                            note.split("GMAIL_MESSAGE_ID:")[-1]
-                            .split()[0]
-                        )
-
-                        saved_ids.add(message_id)
-
-                # Prepare new records
-                records = []
-
-                for item in detected:
-
-                    if item["email_id"] in saved_ids:
-                        continue
-
-                    records.append({
-
-                        "user_id": user_id,
-                        "company": "Email update",
-                        "role": (
-                            item["subject"]
-                            or "Unidentified update"
-                        ),
-                        "status": item["status"],
-                        "applied_date": None,
-
-                        "notes": (
-                            "Detected from Gmail. Please review. "
-                            "Sender: " + item["sender"] +
-                            " | Email date: " + item["date"] +
-                            " | GMAIL_MESSAGE_ID:" + item["email_id"]
-                        )
-
-                    })
-
-                # Save new records
-                if records:
-
-                    st.session_state.supabase_client.table(
-                        "applications"
-                    ).insert(records).execute()
-
-                st.success(
-                    f"Gmail sync complete! "
-                    f"{len(detected)} emails checked and "
-                    f"{len(records)} new records saved."
-                )
-
-        except Exception as error:
-
-            st.error(
-                f"Gmail sync failed: {error}"
-            )
-
-
-    # -----------------------------------------------------
-    # LOAD SAVED APPLICATIONS
-    # -----------------------------------------------------
-
-    st.divider()
-
-    st.subheader("📋 Saved Application Updates")
-
-    try:
-
-        response = (
-            st.session_state.supabase_client
-            .table("applications")
-            .select("*")
-            .eq("user_id", user_id)
-            .order("created_at", desc=True)
-            .execute()
-        )
-
-        saved_applications = response.data or []
-
-        if saved_applications:
-
-            application_df = pd.DataFrame(
-                saved_applications
-            )
-
-            st.metric(
-                "Total Saved Records",
-                len(application_df)
-            )
-
-            st.dataframe(
-                application_df,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.info(
-                "Gmail records are potential application updates. "
-                "Review the email details before treating them "
-                "as confirmed applications."
-            )
-
-        else:
-
-            st.info(
-                "No saved records yet. Click Sync Gmail to begin."
-            )
-
-    except Exception as error:
-
-        st.error(
-            f"Could not load saved applications: {error}"
+            "Add internship applications to view statistics."
         )
